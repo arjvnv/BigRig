@@ -1,5 +1,15 @@
-"""Race for card `llamacpp-race-today-1` (first written for `llamacpp-race-16gb-3`): BigRig against
+"""Race for card `llamacpp-race-today-2` (first written for `llamacpp-race-16gb-3`): BigRig against
 llama.cpp on this Mac, at the memory level the balloon sets (--balloon-gb; 5 GB = simulated 16 GB).
+
+CHANGED FOR llamacpp-race-today-2 (after -today-1 stopped twice at the 16 GB level)
+    Extra RAM is now measured from each run's own start, not from the start of the whole level.
+    In -today-1's first attempt the Mac's other memory rose about 10 GB mid-level and every later
+    run was killed within seconds; in its second the Mac's other memory fell 3-5 GB, so a llama.cpp
+    setting that needs about 9-11 GB of its own (experts of the first 28 layers on the CPU, the rest
+    on the GPU) passed the sweep and was then killed in race round 3. Measured per run, background
+    drift in either direction no longer decides which settings count. A sweep setting must also
+    stay at least 1 GB under the limit (SWEEP_ELIGIBLE_GB) to be raced, so no setting that only
+    just fits is raced and then killed.
 
 CHANGED FOR llamacpp-race-today-1 (the -3 design is otherwise unchanged)
     BigRig is today's main (68175ea) reading its packed blob (see ENGINE HOME). The balloon is a
@@ -67,7 +77,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CARD = "llamacpp-race-today-1"
+CARD = "llamacpp-race-today-2"
 ESTIMATOR_ID = "race-paired-logratio-t95-v1"
 MODEL = os.path.join(ROOT, "models", "Qwen3.6-35B-A3B-4bit")
 GGUF = os.path.join(ROOT, "models", "Qwen3.6-35B-A3B-GGUF", "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
@@ -105,6 +115,7 @@ HEAVIER = {"bigrig-7.5": ["bigrig-9.0"], "llama-ncmoe34-t4": ["llama-ncmoe28-t4"
 RACE_ROUNDS = 12
 SWAP_GROWTH_MAX_GB = 1.0
 EXTRA_MEM_MAX_GB = 11.0
+SWEEP_ELIGIBLE_GB = 10.0   # a sweep setting is raced only if its own peak extra RAM stays at or under this
 BALLOON_KEEP = 0.9
 RUN_TIMEOUT_S = 900
 KEYWORDS = ["heat", "def fib", "9:40"]   # one per climb prompt, inside any competent first 128 tokens
@@ -357,12 +368,19 @@ def paired(b_rows, l_rows, key, alpha=0.05) -> dict:
             "n": len(d), "sd_log": round(s, 5)}
 
 
+def run_extra(before: dict, now: dict) -> float:
+    """Extra RAM a run has added: memory in use now minus memory in use when the run started."""
+    return now["used_gb"] - before["used_gb"]
+
+
 def choose(sweep: dict) -> dict:
     """Each engine's fastest healthy sweep setting by decode tok/s and by long-prompt first-token
-    time (None when an engine has no healthy setting)."""
+    time (None when an engine has no healthy setting). A setting whose own peak extra RAM went
+    above SWEEP_ELIGIBLE_GB is healthy but not raced."""
     out = {}
     for eng in ("bigrig", "llama"):
-        ok = [r for n, r in sweep.items() if n.startswith(eng) and "result" in r and not r["unhealthy"]]
+        ok = [r for n, r in sweep.items() if n.startswith(eng) and "result" in r and not r["unhealthy"]
+              and r.get("peak_extra_gb", 0.0) <= SWEEP_ELIGIBLE_GB]
         out[f"{eng}_decode"] = max(ok, key=lambda r: r["result"]["decode_tok_s"])["config"] if ok else None
         out[f"{eng}_ttft"] = min(ok, key=lambda r: r["result"]["ttft_long_s"])["config"] if ok else None
     return out
@@ -487,11 +505,12 @@ def main():
                               "--out", out], cwd=ROOT,
                              env=env, stdin=subprocess.DEVNULL, stdout=open(out + ".log", "w"),
                              stderr=subprocess.STDOUT, start_new_session=True)
-        t0, killed, peak_extra, swap_max = time.time(), None, 0.0, 0.0
+        t0, killed, peak_extra, peak_extra_level, swap_max = time.time(), None, 0.0, 0.0, 0.0
         while p.poll() is None:
             time.sleep(1.0)
             st = mac_state()
-            peak_extra = max(peak_extra, st["used_gb"] - start["used_gb"])
+            peak_extra = max(peak_extra, run_extra(before, st))       # this run's own growth
+            peak_extra_level = max(peak_extra_level, st["used_gb"] - start["used_gb"])   # recorded only
             swap_max = max(swap_max, st["swap_used_gb"] - start["swap_used_gb"])
             killed = ("power left AC" if not st["ac_power"] else "memory pressure critical" if st["pressure"] >= 4
                       else f"swap grew {swap_max:.2f} GB" if swap_max > SWAP_GROWTH_MAX_GB
@@ -507,7 +526,8 @@ def main():
                 break
         r = {"config": name, "tag": tag, "killed": killed, "exit": p.returncode, "wall_s": round(time.time() - t0, 1),
              "balloon_gb": bgb, "used_before_gb": before["used_gb"],
-             "peak_extra_gb": round(peak_extra, 3), "swap_growth_max_gb": round(swap_max, 3)}
+             "peak_extra_gb": round(peak_extra, 3), "peak_extra_level_gb": round(peak_extra_level, 3),
+             "swap_growth_max_gb": round(swap_max, 3)}
         if killed == "power left AC":
             stop(f"power left AC during {tag}")
         if not killed and p.returncode == 0 and os.path.exists(out):

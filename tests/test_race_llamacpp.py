@@ -1,7 +1,8 @@
 """Checks for bench/race_llamacpp.py's pure parts: setting choice, round order, pairing, health, decision.
 
 WHAT THESE GUARD
-    Card llamacpp-race-today-1 races each engine's fastest-decode setting AND its fastest
+    Card llamacpp-race-today-2 measures extra RAM from each run's own start and races only sweep
+    settings at least 1 GB under the limit. Like -today-1, it races each engine's fastest-decode setting AND its fastest
     long-prompt first-token setting, pairs decode on the first and first-token time on the second,
     and runs at a balloon of 5 GB or 0. Each check below fails if one of those rules is broken
     (verified by reinjecting each bug; see the card).
@@ -44,6 +45,13 @@ check("BigRig fastest decode among healthy (9.0 is unhealthy)", ch["bigrig_decod
 check("BigRig fastest first token is the smallest time, not the largest", ch["bigrig_ttft"] == "bigrig-7.5", ch)
 check("llama.cpp fastest decode", ch["llama_decode"] == "llama-ngl0-t8", ch)
 check("llama.cpp fastest first token", ch["llama_ttft"] == "llama-ncmoe34-t8", ch)
+tight = dict(sweep)
+tight["llama-ngl0-t8"] = dict(sweep["llama-ngl0-t8"], peak_extra_gb=10.4)      # healthy, but within 1 GB of the limit
+tight["llama-ncmoe34-t8"] = dict(sweep["llama-ncmoe34-t8"], peak_extra_gb=10.0)  # exactly at the eligibility bar
+cht = rl.choose(tight)
+check("a setting above SWEEP_ELIGIBLE_GB is not raced", cht["llama_decode"] == "llama-cmoe-t4", cht)
+check("a setting exactly at SWEEP_ELIGIBLE_GB is raced", cht["llama_ttft"] == "llama-ncmoe34-t8", cht)
+check("eligibility bar is 1 GB under the kill limit", rl.SWEEP_ELIGIBLE_GB == rl.EXTRA_MEM_MAX_GB - 1.0)
 check("an engine with no healthy setting gets None",
       rl.choose({"bigrig-6.1": sweep_row("bigrig-6.1", 1, 1, ["x"])})["bigrig_decode"] is None)
 
@@ -121,8 +129,12 @@ check("first token: CI under 1 means BigRig sooner",
       rl.decide(mk(1, 0.9, 1.1), mk(0.58, 0.55, 0.60))["decision_ttft_long"] == "bigrig-first-token-faster")
 check("first token: CI across 1 is no-claim", rl.decide(mk(1, 0.9, 1.1), mk(0.95, 0.85, 1.05))["decision_ttft_long"] == "no-claim")
 
-print("8. the card's constants")
-check("card id", rl.CARD == "llamacpp-race-today-1", rl.CARD)
+print("8. run_extra: growth from the run's own start")
+check("own growth, not growth since the level started",
+      rl.run_extra({"used_gb": 16.0}, {"used_gb": 19.5}) == 3.5)
+
+print("9. the card's constants")
+check("card id", rl.CARD == "llamacpp-race-today-2", rl.CARD)
 check("main arm is today's engine", rl.BIGRIG_COMMITS["main"] == "68175eac2300caf7b61131aa07ccd6073f97248a")
 check("12 scored rounds", rl.RACE_ROUNDS == 12)
 
