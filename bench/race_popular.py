@@ -32,7 +32,10 @@ ROUNDS AND HEALTH
     BigRig failure or a Mac-state kill (power, swap, memory pressure) stops the level.
 
 MEMORY
-    Extra RAM is each run's own growth from its start (race_llamacpp.run_extra); a run is killed
+    Before every run the previous run's processes must be gone and memory in use settled
+    (race_llamacpp.wait_group and settle_memory), so a killed run's memory, which is given back
+    over several seconds, never inflates the next run's starting point. Extra RAM is each run's own
+    growth from that settled start (race_llamacpp.run_extra); a run is killed
     above 11.0 GB, on swap more than 1.0 GB above the level's start, on critical pressure, or at
     900 s.
 
@@ -336,7 +339,7 @@ def main():
 
     def one(name, tag):
         out = os.path.join(work, tag + ".json")
-        before = rl.mac_state()
+        before, settle_s, was_settled = rl.settle_memory()
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__), *configs[name], "--balloon-gb", str(level),
                               "--out", out], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                              stdout=open(out + ".log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
@@ -358,8 +361,9 @@ def main():
                     os.killpg(p.pid, signal.SIGKILL)
                     p.wait()
                 break
+        group_s = rl.wait_group(p.pid)
         r = {"engine": name, "tag": tag, "killed": killed, "exit": p.returncode, "wall_s": round(time.time() - t0, 1),
-             "used_before_gb": before["used_gb"], "peak_extra_gb": round(peak_extra, 3),
+             "used_before_gb": before["used_gb"], "settle_s": settle_s, "settled": was_settled, "group_exit_s": group_s, "peak_extra_gb": round(peak_extra, 3),
              "swap_growth_max_gb": round(swap_max, 3)}
         if not killed and p.returncode == 0 and os.path.exists(out):
             r["result"] = json.load(open(out))

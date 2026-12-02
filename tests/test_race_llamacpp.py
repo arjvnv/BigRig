@@ -1,7 +1,9 @@
 """Checks for bench/race_llamacpp.py's pure parts: setting choice, round order, pairing, health, decision.
 
 WHAT THESE GUARD
-    Card llamacpp-race-today-2 measures extra RAM from each run's own start and races only sweep
+    Card llamacpp-race-today-3 waits before every run until the previous run's processes are gone
+    and memory has settled, drops a raced setting killed for its own memory or time (its comparison
+    becomes failed-mid-race), measures extra RAM from each run's own start, and races only sweep
     settings at least 1 GB under the limit. Like -today-1, it races each engine's fastest-decode setting AND its fastest
     long-prompt first-token setting, pairs decode on the first and first-token time on the second,
     and runs at a balloon of 5 GB or 0. Each check below fails if one of those rules is broken
@@ -10,9 +12,13 @@ WHAT THESE GUARD
 Run: .venv/bin/python tests/test_race_llamacpp.py
 """
 import importlib.util
+import json
 import math
 import os
+import subprocess
 import sys
+import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PATH = os.environ.get("RACE_SCRIPT", os.path.join(ROOT, "bench", "race_llamacpp.py"))
@@ -133,8 +139,136 @@ print("8. run_extra: growth from the run's own start")
 check("own growth, not growth since the level started",
       rl.run_extra({"used_gb": 16.0}, {"used_gb": 19.5}) == 3.5)
 
-print("9. the card's constants")
-check("card id", rl.CARD == "llamacpp-race-today-2", rl.CARD)
+print("9. settled, mac_state_kill, comparison, wait_group")
+check("5 readings within 0.25 GB have settled", rl.settled([15.9, 12.0, 6.1, 5.5, 5.45, 5.4, 5.42, 5.41]))
+check("a falling series has not settled", not rl.settled([15.9, 14.0, 12.1, 9.0, 7.2, 6.0]))
+check("fewer than 5 readings have not settled", not rl.settled([5.4, 5.4, 5.4, 5.4]))
+check("an engine's own memory kill is not the Mac's state", not rl.mac_state_kill("extra RAM 11.38 GB"))
+check("swap, pressure and power are", all(rl.mac_state_kill(k) for k in ("swap grew 1.2 GB", "memory pressure critical", "power left AC")))
+sc = [{"round": rd, "config": c, "result": {"decode_tok_s": v + rd % 2}} for rd in range(1, 13) for c, v in (("b", 16.0), ("l", 8.0))]
+cmp_ok = rl.comparison(sc, {}, "b", "l", "decode_tok_s")
+check("a comparison with both settings raced has a ratio", cmp_ok["outcome"] == "raced" and 1.8 < cmp_ok["ratio"] < 2.2, cmp_ok)
+cmp_drop = rl.comparison(sc, {"l": 3}, "b", "l", "decode_tok_s")
+check("a dropped setting makes its comparison failed-mid-race, no ratio",
+      cmp_drop == {"outcome": "failed-mid-race", "config": "l", "round": 3}, cmp_drop)
+g = subprocess.Popen(["sleep", "1.5"], start_new_session=True)
+t0 = time.time()
+waited = rl.wait_group(g.pid)
+g.wait()
+t1 = time.time()
+check("wait_group(0) returns at once and signals nothing (0 would mean this process's own group)",
+      rl.wait_group(0, limit_s=0.5) == 0.0 and time.time() - t1 < 0.1)
+check("wait_group on this process's own group returns at once", rl.wait_group(os.getpgrp(), limit_s=0.5) == 0.0)
+check("wait_group returns only after the group has exited", time.time() - t0 >= 1.2 and waited >= 1.0, (time.time() - t0, waited))
+
+print("10. main() end to end with stand-ins: lingering memory, a setting dropped mid-race, Mac state")
+ROWS = [{"text": t + " " + " ".join(f"w{i}" for i in range(70)), "tokens": 80, "ttft_s": 1.0, "decode_tokens": 79,
+         "decode_s": 1.0, "prompt_tokens": 30, "mlx_prompt_tokens": 30} for t in ("heat flows", "def fib(n):", "at 9:40 the train")]
+SPEED = {"bigrig-6.1": (16.0, 9.5), "bigrig-7.5": (17.0, 9.6), "bigrig-9.0": (17.2, 9.7), "llama-cmoe-t4": (5.9, 108.0),
+         "llama-cmoe-t8": (6.0, 109.0), "llama-ngl0-t8": (8.8, 125.0), "llama-ncmoe34-t4": (6.5, 98.0),
+         "llama-ncmoe34-t8": (6.7, 99.0), "llama-ncmoe28-t4": (4.7, 89.0), "llama-ncmoe28-t8": (5.2, 90.0)}
+
+
+def run_main(own, linger_gb=10.0, kill_in_race=None, mac_kill_in_race=None):
+    """own: GB of a run's own growth per config (default 4.0). After a killed run, memory stays
+    `linger_gb` higher for 3 readings. kill_in_race: (config, round) whose run blows the memory
+    limit. mac_kill_in_race: (config, round) that triggers critical pressure."""
+    work = tempfile.mkdtemp(prefix="race_llamacpp_test_")
+    state = {"base": 5.4, "run": None, "linger": 0, "mac": False}
+    waits = []
+    REAL = rl.subprocess.Popen
+
+    class FakeProc:
+        def __new__(cls, cmd, *x, **kw):
+            if "--worker" not in cmd:
+                return REAL(cmd, *x, **kw)
+            return super().__new__(cls)
+
+        def __init__(self, cmd, *x, **kw):
+            a = cmd[2:]
+            self.out = a[a.index("--out") + 1]
+            tag = os.path.basename(self.out)
+            self.name = tag.split("-", 2)[2][:-5] if tag.startswith("race-r") else tag[len("sweep-"):-5]
+            self.rd = int(tag[6:8]) if tag.startswith("race-r") else -1
+            self.extra = own.get(self.name, 4.0)
+            self.pid = 40000 + len(waits) + int(time.time() * 1000) % 1000
+            if kill_in_race == (self.name, self.rd):
+                self.extra = 11.5
+            state["mac"] = mac_kill_in_race == (self.name, self.rd)
+            state["run"], self.polls, self.returncode = self, 0, None
+
+        def poll(self):
+            self.polls += 1
+            if self.polls < 3:
+                return None
+            dec, tl = SPEED[self.name]
+            json.dump({"engine": "bigrig" if self.name.startswith("bigrig") else "llama",
+                       "rows": [dict(r, decode_tokens=dec) for r in ROWS],
+                       "long": {"ttft_s": tl, "prompt_tokens": 1771, "mlx_prompt_tokens": 1771}, "decode_tok_s": dec,
+                       "ttft_s": 1.0, "ttft_long_s": tl, "peak_mem_gb": 1.0, "balloon_req_gb": 5.0, "balloon_start_gb": 5.0,
+                       "balloon_end_gb": 5.0, "modules_outside_arm": []}, open(self.out, "w"))
+            self.returncode, state["run"] = 0, None
+            return 0
+
+        def wait(self, timeout=None):
+            state["run"], state["linger"], self.returncode = None, 3, -15
+            return -15
+
+    def fake_state():
+        run = state["run"]
+        if run is None and state["linger"] > 0:
+            state["linger"] -= 1
+            used = state["base"] + linger_gb
+        else:
+            used = state["base"] + (run.extra if run else 0.0)
+        return {"ac_power": True, "swap_used_gb": 0.0, "pressure": 4 if (run and state["mac"]) else 1, "used_gb": used}
+
+    saved = (rl.subprocess.Popen, rl.mac_state, rl.time.sleep, rl.os.killpg, rl.wait_group,
+             rl.ct.scratch_home, rl.ct.remove_home, rl.ct.engine_reads_blob)
+    rl.subprocess.Popen, rl.mac_state, rl.time.sleep = FakeProc, fake_state, (lambda s: None)
+    rl.os.killpg, rl.wait_group = (lambda pid, sig: None), (lambda pgid, limit_s=60: (waits.append(pgid), 0.0)[1])
+    rl.ct.scratch_home, rl.ct.remove_home = (lambda root: os.path.join(work, "home")), (lambda h: None)
+    rl.ct.engine_reads_blob = lambda arm, env, model=None: True
+    os.environ["LAB_RESULTS"], os.environ["LAB_RUN_DIR"] = os.path.join(work, "results.json"), work
+    sys.argv, code = ["race_llamacpp.py", "--balloon-gb", "5"], None
+    try:
+        rl.main()
+    except SystemExit as e:
+        code = e.code
+    finally:
+        (rl.subprocess.Popen, rl.mac_state, rl.time.sleep, rl.os.killpg, rl.wait_group,
+         rl.ct.scratch_home, rl.ct.remove_home, rl.ct.engine_reads_blob) = saved
+    res = json.load(open(os.path.join(work, "results.json")))
+    res["_waits"] = waits
+    return res, code
+
+
+heavy = {"llama-ncmoe34-t4": 11.3, "llama-ncmoe34-t8": 11.4}
+r, code = run_main(heavy)
+sw = r["sweep"]
+check("the setting after a killed one is measured from settled memory, so it is killed too",
+      sw["llama-ncmoe34-t8"]["killed"] is not None and sw["llama-ncmoe34-t8"]["used_before_gb"] < 6.0,
+      (sw["llama-ncmoe34-t8"].get("killed"), sw["llama-ncmoe34-t8"].get("used_before_gb")))
+check("...settling waited at least the 5 readings", sw["llama-ncmoe34-t8"]["settle_s"] >= 0 and sw["llama-ncmoe34-t8"]["settled"])
+n_runs = len([x for x in list(r["sweep"].values()) + r["race"] if "tag" in x])
+check("main waits for each run's process group to exit, once per run", len(r["_waits"]) == n_runs and len(set(r["_waits"])) == n_runs,
+      (len(r["_waits"]), n_runs))
+check("neither heavy setting is raced", not {"llama-ncmoe34-t4", "llama-ncmoe34-t8"} & set(r["race_configs"]), r["race_configs"])
+check("the level completes with both comparisons raced", code is None and r["decode"]["outcome"] == "raced"
+      and r["ttft_long"]["outcome"] == "raced", (code, r.get("stopped_reason")))
+r, code = run_main({}, kill_in_race=("llama-ncmoe28-t4", 4))   # llama.cpp's fastest first-token setting here
+check("a raced setting killed for its own memory is dropped, not a stop", code is None and r["dropped"] == {"llama-ncmoe28-t4": 4},
+      (code, r.get("dropped"), r.get("stopped_reason")))
+check("...its comparison is failed-mid-race", r["decision_ttft_long"] == "failed-mid-race"
+      and r["ttft_long"] == {"outcome": "failed-mid-race", "config": "llama-ncmoe28-t4", "round": 4}, r.get("ttft_long"))
+check("...the other comparison is still decided", r["decode"]["outcome"] == "raced" and r["decision"] == "bigrig-faster",
+      (r.get("decode"), r.get("decision")))
+check("...and the dropped setting is not run again", not any(x["config"] == "llama-ncmoe28-t4" and x["round"] > 4 for x in r["race"]))
+r, code = run_main({}, mac_kill_in_race=("llama-ngl0-t8", 2))
+check("critical memory pressure in the race stops the level", code == 3 and "pressure" in str(r.get("stopped_reason")), r.get("stopped_reason"))
+
+print("11. the card's constants")
+check("card id", rl.CARD == "llamacpp-race-today-3", rl.CARD)
 check("main arm is today's engine", rl.BIGRIG_COMMITS["main"] == "68175eac2300caf7b61131aa07ccd6073f97248a")
 check("12 scored rounds", rl.RACE_ROUNDS == 12)
 

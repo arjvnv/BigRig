@@ -1,5 +1,16 @@
-"""Race for card `llamacpp-race-today-2` (first written for `llamacpp-race-16gb-3`): BigRig against
+"""Race for card `llamacpp-race-today-3` (first written for `llamacpp-race-16gb-3`): BigRig against
 llama.cpp on this Mac, at the memory level the balloon sets (--balloon-gb; 5 GB = simulated 16 GB).
+
+CHANGED FOR llamacpp-race-today-3 (after -today-2 stopped in race round 0)
+    A run killed for memory gives its memory back over several seconds after its worker exits, and
+    the next run started at once: in -today-2 the run after a killed llama.cpp setting began with
+    15.9 GB in use instead of about 5.4, so its own growth read 1.22 GB, it passed the sweep, and
+    it was killed in race round 0 at 11.38 GB. Before every run the script now waits until the
+    previous run's whole process group is gone and memory in use has settled (5 readings a second
+    apart within 0.25 GB, at most 180 s), and records both waits. A raced setting killed for its
+    own memory or time in the race no longer stops the level: it is dropped, its comparison is
+    reported as failed-mid-race with no ratio, and the other comparison runs on. Mac-state kills
+    (power, swap, pressure) and bad replies still stop the level.
 
 CHANGED FOR llamacpp-race-today-2 (after -today-1 stopped twice at the 16 GB level)
     Extra RAM is now measured from each run's own start, not from the start of the whole level.
@@ -77,7 +88,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CARD = "llamacpp-race-today-2"
+CARD = "llamacpp-race-today-3"
 ESTIMATOR_ID = "race-paired-logratio-t95-v1"
 MODEL = os.path.join(ROOT, "models", "Qwen3.6-35B-A3B-4bit")
 GGUF = os.path.join(ROOT, "models", "Qwen3.6-35B-A3B-GGUF", "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
@@ -115,7 +126,10 @@ HEAVIER = {"bigrig-7.5": ["bigrig-9.0"], "llama-ncmoe34-t4": ["llama-ncmoe28-t4"
 RACE_ROUNDS = 12
 SWAP_GROWTH_MAX_GB = 1.0
 EXTRA_MEM_MAX_GB = 11.0
-SWEEP_ELIGIBLE_GB = 10.0   # a sweep setting is raced only if its own peak extra RAM stays at or under this
+SWEEP_ELIGIBLE_GB = 10.0
+SETTLE_N, SETTLE_SPAN_GB, SETTLE_MAX_S = 5, 0.25, 180   # memory has settled: 5 readings within 0.25 GB
+GROUP_WAIT_S = 60                                       # longest wait for a finished run's processes to exit
+MAC_STATE_KILLS = ("power left AC", "memory pressure critical", "swap grew")   # a sweep setting is raced only if its own peak extra RAM stays at or under this
 BALLOON_KEEP = 0.9
 RUN_TIMEOUT_S = 900
 KEYWORDS = ["heat", "def fib", "9:40"]   # one per climb prompt, inside any competent first 128 tokens
@@ -368,6 +382,55 @@ def paired(b_rows, l_rows, key, alpha=0.05) -> dict:
             "n": len(d), "sd_log": round(s, 5)}
 
 
+def settled(readings: list, n: int = SETTLE_N, span: float = SETTLE_SPAN_GB) -> bool:
+    """True once the last n readings of memory in use lie within `span` GB of each other."""
+    return len(readings) >= n and max(readings[-n:]) - min(readings[-n:]) <= span
+
+
+def settle_memory() -> tuple:
+    """Wait until memory in use stops moving. Returns (state, seconds waited, settled?)."""
+    t0, readings = time.time(), []
+    while True:
+        st = mac_state()
+        readings.append(st["used_gb"])
+        if settled(readings) or time.time() - t0 > SETTLE_MAX_S:
+            return st, round(time.time() - t0, 1), settled(readings)
+        time.sleep(1.0)
+
+
+def wait_group(pgid: int, limit_s: float = GROUP_WAIT_S) -> float:
+    """Wait until no process is left in process group `pgid` (SIGKILL after limit_s). Seconds waited.
+    Never signals group 0 or 1 or this process's own group: killpg(0, ...) means "my own group"."""
+    if pgid <= 1 or pgid == os.getpgrp():
+        return 0.0
+    t0 = time.time()
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return round(time.time() - t0, 1)
+        if time.time() - t0 > limit_s:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.2)
+
+
+def mac_state_kill(killed) -> bool:
+    """A kill caused by the Mac (power, swap, pressure), not by the run's own memory or time."""
+    return bool(killed) and any(str(killed).startswith(k) for k in MAC_STATE_KILLS)
+
+
+def comparison(scored: list, dropped: dict, b_cfg: str, l_cfg: str, key: str) -> dict:
+    """Paired result for one comparison, or failed-mid-race if either of its settings was dropped."""
+    for cfg in (b_cfg, l_cfg):
+        if cfg in dropped:
+            return {"outcome": "failed-mid-race", "config": cfg, "round": dropped[cfg]}
+    b, l = pair_rows(scored, b_cfg, l_cfg)
+    return {"outcome": "raced", **paired(b, l, key)}
+
+
 def run_extra(before: dict, now: dict) -> float:
     """Extra RAM a run has added: memory in use now minus memory in use when the run started."""
     return now["used_gb"] - before["used_gb"]
@@ -499,7 +562,7 @@ def main():
 
     def one(name, tag):
         out = os.path.join(work, tag + ".json")
-        before = mac_state()
+        before, settle_s, was_settled = settle_memory()
         bgb = level
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__), *configs[name], "--balloon-gb", str(bgb),
                               "--out", out], cwd=ROOT,
@@ -524,8 +587,10 @@ def main():
                     os.killpg(p.pid, signal.SIGKILL)
                     p.wait()
                 break
+        group_s = wait_group(p.pid)
         r = {"config": name, "tag": tag, "killed": killed, "exit": p.returncode, "wall_s": round(time.time() - t0, 1),
-             "balloon_gb": bgb, "used_before_gb": before["used_gb"],
+             "balloon_gb": bgb, "used_before_gb": before["used_gb"], "settle_s": settle_s, "settled": was_settled,
+             "group_exit_s": group_s,
              "peak_extra_gb": round(peak_extra, 3), "peak_extra_level_gb": round(peak_extra_level, 3),
              "swap_growth_max_gb": round(swap_max, 3)}
         if killed == "power left AC":
@@ -565,23 +630,32 @@ def main():
         print(f"llama.cpp had no healthy setting at balloon {level} GB", flush=True)
         return
     cfgs = res["race_configs"] = race_configs(chosen)
+    dropped = res["dropped"] = {}
     for rd in range(RACE_ROUNDS + 1):
-        for name in round_order(cfgs, rd):
+        for name in round_order([c for c in cfgs if c not in dropped], rd):
             r = one(name, f"race-r{rd:02d}-{name}")
             r["round"] = rd
             res["race"].append(r)
             save()
             if r["unhealthy"]:
+                if r["killed"] and not mac_state_kill(r["killed"]):
+                    dropped[name] = rd          # its own memory or time: drop it, keep racing the rest
+                    continue
                 stop(f"race run {r['tag']} unhealthy: {r['unhealthy']}")
     scored = [r for r in res["race"] if r["round"] >= 1]
-    b_res, l_res = pair_rows(scored, chosen["bigrig_decode"], chosen["llama_decode"])
-    bt_res, lt_res = pair_rows(scored, chosen["bigrig_ttft"], chosen["llama_ttft"])
-    dec = paired(b_res, l_res, "decode_tok_s")
-    ttft = paired(bt_res, lt_res, "ttft_long_s")
-    res.update(decode=dec, ttft_long=ttft, **decide(dec, ttft))
+    scored = [r for r in scored if not r["unhealthy"]]
+    dec = comparison(scored, dropped, chosen["bigrig_decode"], chosen["llama_decode"], "decode_tok_s")
+    ttft = comparison(scored, dropped, chosen["bigrig_ttft"], chosen["llama_ttft"], "ttft_long_s")
+    res.update(decode=dec, ttft_long=ttft)
+    neutral = {"ratio": 1.0, "lo": 0.5, "hi": 1.5}   # the other comparison's slot when deciding one
+    res["decision"] = decide(dec, neutral)["decision"] if dec["outcome"] == "raced" else "failed-mid-race"
+    res["decision_ttft_long"] = (decide(neutral, ttft)["decision_ttft_long"] if ttft["outcome"] == "raced"
+                                 else "failed-mid-race")
     res["by_config"] = {}
     for cfg in cfgs:
         rows = sorted((r for r in scored if r["config"] == cfg), key=lambda r: r["round"])
+        if not rows:
+            continue
         res["by_config"][cfg] = {f"median_{k}": round(statistics.median(r["result"][k] for r in rows), 4)
                                  for k in ("decode_tok_s", "ttft_s", "ttft_long_s", "peak_mem_gb")}
         res["by_config"][cfg]["median_peak_extra_gb"] = round(statistics.median(r["peak_extra_gb"] for r in rows), 3)

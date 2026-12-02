@@ -124,7 +124,9 @@ def run_main(level, fail=None, own=None):
                 "used_gb": state["base"] + extra}
 
     rp.subprocess.Popen = FakeProc
-    saved = (rp.rl.mac_state, rp.time.sleep, rp.os.killpg, rp.rl.ct.scratch_home, rp.rl.ct.remove_home, rp.rl.ct.engine_reads_blob)
+    saved = (rp.rl.mac_state, rp.time.sleep, rp.os.killpg, rp.rl.ct.scratch_home, rp.rl.ct.remove_home, rp.rl.ct.engine_reads_blob,
+             rp.rl.wait_group)
+    rp.rl.wait_group = lambda pgid, limit_s=60: 0.0
     rp.rl.mac_state = fake_state
     rp.time.sleep = lambda s: None
     rp.os.killpg = lambda pid, sig: None
@@ -140,7 +142,8 @@ def run_main(level, fail=None, own=None):
         code = e.code
     finally:
         rp.subprocess.Popen = REAL
-        (rp.rl.mac_state, rp.time.sleep, rp.os.killpg, rp.rl.ct.scratch_home, rp.rl.ct.remove_home, rp.rl.ct.engine_reads_blob) = saved
+        (rp.rl.mac_state, rp.time.sleep, rp.os.killpg, rp.rl.ct.scratch_home, rp.rl.ct.remove_home, rp.rl.ct.engine_reads_blob,
+         rp.rl.wait_group) = saved
     return json.load(open(os.path.join(work, "results.json"))), seen, code
 
 
@@ -153,6 +156,7 @@ check("decode ratio vs llama.cpp is 16/6", abs(r["competitors"]["llama-default"]
       r["competitors"]["llama-default"]["decode"])
 r24, seen24, _ = run_main(0.0)
 check("BigRig at the 24 GB level runs its default budget", {s[3] for s in seen24 if s[0] == "bigrig"} == {"default"})
+check("every run records that memory had settled before it", all(x.get("settled") for x in r24["runs"]))
 check("no balloon at the 24 GB level", {s[2] for s in seen24} == {0.0})
 r, seen, code = run_main(5.0, fail={("ollama-default", 0): "bad"})
 check("Ollama failing round 0 did not run; the race goes on", r["competitors"]["ollama-default"] == {"outcome": "did-not-run"}
