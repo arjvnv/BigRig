@@ -1,4 +1,15 @@
-"""Race for card `llamacpp-race-16gb-3`: BigRig against llama.cpp on a simulated 16 GB Mac.
+"""Race for card `llamacpp-race-today-1` (first written for `llamacpp-race-16gb-3`): BigRig against
+llama.cpp on this Mac, at the memory level the balloon sets (--balloon-gb; 5 GB = simulated 16 GB).
+
+CHANGED FOR llamacpp-race-today-1 (the -3 design is otherwise unchanged)
+    BigRig is today's main (68175ea) reading its packed blob (see ENGINE HOME). The balloon is a
+    run argument, so one script covers the simulated 16 GB Mac (5 GB) and the 24 GB Mac as is (0;
+    the balloon check then does not apply). Card -3 raced each engine's fastest-decode setting and
+    reported first-token time from those same settings, which was not llama.cpp's fastest
+    first-token setting. Now each engine also races its fastest long-prompt first-token setting
+    from the sweep when that is a different setting: decode pairs the two fastest-decode settings,
+    first-token time pairs the two fastest-first-token settings, and every round runs all the
+    chosen settings in a rotated order.
 
 SAME MACHINE FOR BOTH
     This 24 GB Mac with a fixed 5 GB random-data balloon held for every run (why -3: card -1 had a
@@ -56,7 +67,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CARD = "llamacpp-race-16gb-3"
+CARD = "llamacpp-race-today-1"
 ESTIMATOR_ID = "race-paired-logratio-t95-v1"
 MODEL = os.path.join(ROOT, "models", "Qwen3.6-35B-A3B-4bit")
 GGUF = os.path.join(ROOT, "models", "Qwen3.6-35B-A3B-GGUF", "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
@@ -69,7 +80,8 @@ MAX_TOKENS = 128
 LONG_MAX_TOKENS = 32
 README_COMMIT = "626c47a29abbabc94a627da546bcd7cc2b654dcf"
 LONG_CHARS = 6000
-BIGRIG_COMMITS = {"base": "6e87fcd4030a4f79493f8c4156fa5f3b098e9ae6",
+BIGRIG_COMMITS = {"main": "68175eac2300caf7b61131aa07ccd6073f97248a",   # card llamacpp-race-today-1
+                  "base": "6e87fcd4030a4f79493f8c4156fa5f3b098e9ae6",    # card llamacpp-race-16gb-3,
                   "warm": "1c89e3df5aa4c40ad85fdc642357cbd8dc972091",
                   "warm_fast": "0a9bf849f5231711dc070221264ce3addbcb1884"}
 # Sweep order is least memory first: a setting killed for memory skips the heavier ones after it.
@@ -239,7 +251,7 @@ def worker_bigrig(arm_dir: str, budget: float, out: str, balloon_gb: float = BAL
             if n == "bigrig_engine" or n.startswith("bigrig_engine.")}
     res = summarise(rows, long, {"engine": "bigrig", "budget_gb": budget, "capacity": capacity, "full_layers": full_layers, "exact": exact,
                                  "load_s": round(load_s, 2), "peak_mem_gb": round(peak.value, 3),
-                                 "balloon_start_gb": round(b0, 2), "balloon_end_gb": round(b1, 2),
+                                 "balloon_req_gb": balloon_gb, "balloon_start_gb": round(b0, 2), "balloon_end_gb": round(b1, 2),
                                  "modules_outside_arm": [n for n, f in mods.items() if not f or not
                                                          os.path.realpath(f).startswith(arm_dir + os.sep)]})
     json.dump(res, open(out, "w"), indent=1)
@@ -301,8 +313,8 @@ def worker_llama(flags: list, out: str, balloon_gb: float = BALLOON_GB):
             balloon.stdin.close()
             balloon.wait(timeout=30)
     res = summarise(rows, long, {"engine": "llama", "flags": flags, "load_s": round(load_s, 2),
-                                 "peak_mem_gb": round(peak.value, 3), "balloon_start_gb": round(b0, 2),
-                                 "balloon_end_gb": round(b1, 2)})
+                                 "peak_mem_gb": round(peak.value, 3), "balloon_req_gb": balloon_gb,
+                                 "balloon_start_gb": round(b0, 2), "balloon_end_gb": round(b1, 2)})
     json.dump(res, open(out, "w"), indent=1)
 
 
@@ -317,7 +329,10 @@ def unhealthy(res) -> list:
             why.append(f"reply only {r['tokens']} tokens")
         if any(flat.count(flat[i:i + 20]) >= 5 for i in range(0, max(0, len(flat) - 20), 10)):
             why.append("reply repeats itself")
-    if res["balloon_start_gb"] <= 0 or res["balloon_end_gb"] < BALLOON_KEEP * res["balloon_start_gb"]:
+    # A run without a balloon (the 24 GB Mac as is) has none to check. Records from before
+    # balloon_req_gb existed all asked for BALLOON_GB.
+    if res.get("balloon_req_gb", BALLOON_GB) > 0 and (
+            res["balloon_start_gb"] <= 0 or res["balloon_end_gb"] < BALLOON_KEEP * res["balloon_start_gb"]):
         why.append(f"balloon {res['balloon_start_gb']} -> {res['balloon_end_gb']} GB")
     if res["engine"] == "bigrig":
         # Not gated on the locked reference: BigRig's reply depends on the expert plan it picks
@@ -340,6 +355,43 @@ def paired(b_rows, l_rows, key, alpha=0.05) -> dict:
     h = t_quantile(1 - alpha / 2, len(d) - 1) * s / math.sqrt(len(d))
     return {"ratio": round(math.exp(m), 4), "lo": round(math.exp(m - h), 4), "hi": round(math.exp(m + h), 4),
             "n": len(d), "sd_log": round(s, 5)}
+
+
+def choose(sweep: dict) -> dict:
+    """Each engine's fastest healthy sweep setting by decode tok/s and by long-prompt first-token
+    time (None when an engine has no healthy setting)."""
+    out = {}
+    for eng in ("bigrig", "llama"):
+        ok = [r for n, r in sweep.items() if n.startswith(eng) and "result" in r and not r["unhealthy"]]
+        out[f"{eng}_decode"] = max(ok, key=lambda r: r["result"]["decode_tok_s"])["config"] if ok else None
+        out[f"{eng}_ttft"] = min(ok, key=lambda r: r["result"]["ttft_long_s"])["config"] if ok else None
+    return out
+
+
+def race_configs(chosen: dict) -> list:
+    """The settings every round runs: both fastest-decode settings, then any fastest-first-token
+    setting that is not already in, without repeats."""
+    cfgs = []
+    for k in ("bigrig_decode", "llama_decode", "bigrig_ttft", "llama_ttft"):
+        if chosen[k] not in cfgs:
+            cfgs.append(chosen[k])
+    return cfgs
+
+
+def round_order(cfgs: list, rd: int) -> list:
+    """Round rd runs the settings rotated by rd, so each takes each position equally often. With
+    two settings this is card -3's alternation: [b, l] in even rounds, [l, b] in odd ones."""
+    k = rd % len(cfgs)
+    return cfgs[k:] + cfgs[:k]
+
+
+def pair_rows(scored: list, b_cfg: str, l_cfg: str) -> tuple:
+    """Results of two settings, matched by round (rounds where both ran, in round order)."""
+    by = {}
+    for r in scored:
+        by.setdefault(r["round"], {})[r["config"]] = r
+    rounds = sorted(rd for rd, c in by.items() if b_cfg in c and l_cfg in c)
+    return [by[rd][b_cfg]["result"] for rd in rounds], [by[rd][l_cfg]["result"] for rd in rounds]
 
 
 def decide(dec: dict, ttft: dict) -> dict:
@@ -375,7 +427,9 @@ def main():
     ap.add_argument("--budget", type=float)
     ap.add_argument("--flags")
     ap.add_argument("--out")
-    ap.add_argument("--balloon-gb", type=float, default=BALLOON_GB)
+    ap.add_argument("--balloon-gb", type=float, default=BALLOON_GB,
+                    help="memory level for every run: 5 = simulated 16 GB Mac, 0 = this Mac as is")
+    ap.add_argument("--arm", choices=sorted(BIGRIG_COMMITS), default="main")
     ap.add_argument("--smoke", action="store_true",
                     help="plumbing check only: one run per engine, no balloon, base BigRig; never a result")
     a = ap.parse_args()
@@ -388,6 +442,7 @@ def main():
     work = os.environ.get("LAB_RUN_DIR") or os.path.dirname(os.path.abspath(res_path))
     start = mac_state()
     res = {"estimator_id": ESTIMATOR_ID, "card": CARD, "complete": False, "mac_start": start, "sweep": {}, "race": []}
+    level = 0.0 if a.smoke else a.balloon_gb
 
     def save():
         json.dump(res, open(res_path, "w"), indent=1)
@@ -405,7 +460,7 @@ def main():
         stop(f"llama-server is not {LLAMA_VERSION}")
     if os.path.getsize(GGUF) != GGUF_BYTES:
         stop("GGUF size changed")
-    run, arm, commit = "fixed", "base", BIGRIG_COMMITS["base"]
+    run, arm, commit = "fixed", a.arm, BIGRIG_COMMITS[a.arm]
     arm_dir = os.path.realpath(os.path.join(work, "bigrig_arm"))
     os.makedirs(arm_dir)
     tar = subprocess.run(["git", "-C", ROOT, "archive", commit, "bigrig_engine"], capture_output=True, check=True).stdout
@@ -422,12 +477,12 @@ def main():
              "(missing, incomplete or outdated): run from the checkout that holds a current one")
     configs = {n: ["--worker", "bigrig", "--arm-dir", arm_dir, "--budget", str(b)] for n, b in BIGRIG_GRID}
     configs.update({n: ["--worker", "llama", "--flags", json.dumps(f)] for n, f in LLAMA_GRID})
-    res["balloon_gb"] = 0.0 if a.smoke else BALLOON_GB
+    res["balloon_gb"] = level
 
     def one(name, tag):
         out = os.path.join(work, tag + ".json")
         before = mac_state()
-        bgb = 0.0 if a.smoke else BALLOON_GB
+        bgb = level
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__), *configs[name], "--balloon-gb", str(bgb),
                               "--out", out], cwd=ROOT,
                              env=env, stdin=subprocess.DEVNULL, stdout=open(out + ".log", "w"),
@@ -480,22 +535,18 @@ def main():
         if r["killed"] and r["killed"] != "timeout":
             skip.update(HEAVIER.get(name, []))
 
-    def best(prefix):
-        ok = [r for n, r in res["sweep"].items() if n.startswith(prefix) and "result" in r and not r["unhealthy"]]
-        return max(ok, key=lambda r: r["result"]["decode_tok_s"])["config"] if ok else None
-
-    b_cfg, l_cfg = best("bigrig"), best("llama")
-    res["chosen"] = {"bigrig": b_cfg, "llama": l_cfg}
-    if b_cfg is None:
+    chosen = choose(res["sweep"])
+    res["chosen"] = chosen
+    if chosen["bigrig_decode"] is None:
         stop("no healthy BigRig setting")
-    if l_cfg is None:
+    if chosen["llama_decode"] is None:
         res.update(complete=True, decision="llama-did-not-run", mac_end=mac_state())
         save()
-        print("llama.cpp had no healthy setting on the simulated 16 GB Mac", flush=True)
+        print(f"llama.cpp had no healthy setting at balloon {level} GB", flush=True)
         return
+    cfgs = res["race_configs"] = race_configs(chosen)
     for rd in range(RACE_ROUNDS + 1):
-        order = [b_cfg, l_cfg] if rd % 2 == 0 else [l_cfg, b_cfg]
-        for name in order:
+        for name in round_order(cfgs, rd):
             r = one(name, f"race-r{rd:02d}-{name}")
             r["round"] = rd
             res["race"].append(r)
@@ -503,21 +554,23 @@ def main():
             if r["unhealthy"]:
                 stop(f"race run {r['tag']} unhealthy: {r['unhealthy']}")
     scored = [r for r in res["race"] if r["round"] >= 1]
-    b_rows = sorted((r for r in scored if r["config"] == b_cfg), key=lambda r: r["round"])
-    l_rows = sorted((r for r in scored if r["config"] == l_cfg), key=lambda r: r["round"])
-    b_res, l_res = [r["result"] for r in b_rows], [r["result"] for r in l_rows]
+    b_res, l_res = pair_rows(scored, chosen["bigrig_decode"], chosen["llama_decode"])
+    bt_res, lt_res = pair_rows(scored, chosen["bigrig_ttft"], chosen["llama_ttft"])
     dec = paired(b_res, l_res, "decode_tok_s")
-    ttft = paired(b_res, l_res, "ttft_long_s")
+    ttft = paired(bt_res, lt_res, "ttft_long_s")
     res.update(decode=dec, ttft_long=ttft, **decide(dec, ttft))
-    for eng, rows in (("bigrig", b_res), ("llama", l_res)):
-        res[eng].update({f"median_{k}": round(statistics.median(r[k] for r in rows), 4)
-                         for k in ("decode_tok_s", "ttft_s", "ttft_long_s", "peak_mem_gb")})
-    res["bigrig"]["median_peak_extra_gb"] = round(statistics.median(r["peak_extra_gb"] for r in b_rows), 3)
-    res["llama"]["median_peak_extra_gb"] = round(statistics.median(r["peak_extra_gb"] for r in l_rows), 3)
+    res["by_config"] = {}
+    for cfg in cfgs:
+        rows = sorted((r for r in scored if r["config"] == cfg), key=lambda r: r["round"])
+        res["by_config"][cfg] = {f"median_{k}": round(statistics.median(r["result"][k] for r in rows), 4)
+                                 for k in ("decode_tok_s", "ttft_s", "ttft_long_s", "peak_mem_gb")}
+        res["by_config"][cfg]["median_peak_extra_gb"] = round(statistics.median(r["peak_extra_gb"] for r in rows), 3)
+        res["by_config"][cfg]["n"] = len(rows)
     res.update(complete=True, mac_end=mac_state())
     res["swap_growth_gb"] = round(res["mac_end"]["swap_used_gb"] - start["swap_used_gb"], 3)
     save()
-    print(json.dumps({k: res[k] for k in ("chosen", "decode", "ttft_long", "decision", "decision_ttft_long")}, indent=1))
+    print(json.dumps({k: res[k] for k in ("chosen", "race_configs", "decode", "ttft_long", "decision",
+                                          "decision_ttft_long")}, indent=1))
 
 
 if __name__ == "__main__":
