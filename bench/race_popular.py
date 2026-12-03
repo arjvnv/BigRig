@@ -1,16 +1,20 @@
-"""Race for card `popular-engines-race-1`: BigRig against llama.cpp and Ollama, each as a user runs it.
+"""Race for card `popular-engines-race-2`: BigRig against llama.cpp and Ollama, each as a user runs it.
 
 WHY THIS RACE
-    llamacpp-race-today-2 races BigRig against llama.cpp with llama.cpp tuned (its best of seven
+    llamacpp-race-today-3 races BigRig against llama.cpp with llama.cpp tuned (its best of seven
     settings). Most people never tune: they run `llama-server -m model.gguf` or Ollama with its
     defaults. This race measures what those users get, on the same Mac, model, prompts and timing
-    rule, at the same two memory levels (--balloon-gb 5 = simulated 16 GB Mac, 0 = this 24 GB Mac).
+    rule, on this 24 GB Mac as it is (--balloon-gb 0) and nowhere else.
+
+WHY 24 GB ONLY, AND WHY NO RAM CAP (card -1 was voided by its plumbing trial, 2026-12-03)
+    llama.cpp 0.9.0 and Ollama size themselves to the GPU memory limit of the real machine, so a
+    balloon cannot show them a 16 GB Mac. And a per-run RAM cap below what an engine takes at its
+    defaults measures whether it fit the cap, not what a user gets. Each engine here uses what it
+    chooses; a run is stopped only for the Mac's safety (critical pressure, runaway swap) or time.
 
 ENGINES (each a fresh process per run)
-    bigrig          today's main (68175ea), packed blob, as BigRig tells a user on that Mac to run
-                    it: budget 6.1 GB at the 16 GB level (the figure `doctor` prints for a 16 GB
-                    Mac, whose 35% default is below what this model needs) and no budget at the
-                    24 GB level (its default, 35% of installed memory).
+    bigrig          today's main (68175ea), packed blob, as a user runs it here: no budget flag
+                    (its default, 35% of installed memory).
     llama-default   llama-server 0.9.0 with only -c 4096 -np 1 --no-webui: every other setting is
                     llama.cpp's default (GPU layers, threads, mmap, repacking, flash attention).
     ollama-default  `ollama serve` 0.40.19 with no environment settings, on a model created from
@@ -26,21 +30,21 @@ SAME INPUT, SAME TIMING
 
 ROUNDS AND HEALTH
     Round 0 is a discarded warm-up and the load check: an engine that fails it (refuses to load,
-    crashes, is killed for memory, or answers badly) did not run at that level, and no ratio is
-    computed for it. Rounds 1-12 run every engine that passed, in an order rotated each round. A
-    competitor that fails a scored round is dropped for the level (failed-mid-race, no ratio); a
-    BigRig failure or a Mac-state kill (power, swap, memory pressure) stops the level.
+    crashes, drives memory pressure critical, swaps more than 4 GB, times out, or answers badly)
+    did not run, and no ratio is computed for it. Rounds 1-12 run every engine that passed, in an
+    order rotated each round. A competitor that fails a scored round is dropped (failed-mid-race,
+    no ratio). A BigRig failure stops the level; so does the Mac's own state (power off AC, or
+    memory pressure that does not return to normal before a run).
 
 MEMORY
-    Before every run the previous run's processes must be gone and memory in use settled
-    (race_llamacpp.wait_group and settle_memory), so a killed run's memory, which is given back
-    over several seconds, never inflates the next run's starting point. Extra RAM is each run's own
-    growth from that settled start (race_llamacpp.run_extra); a run is killed
-    above 11.0 GB, on swap more than 1.0 GB above the level's start, on critical pressure, or at
-    900 s.
+    Before every run: the previous run's processes gone (race_llamacpp.wait_group), memory pressure
+    back to normal (at most PRESSURE_WAIT_S polls), then memory in use settled
+    (race_llamacpp.settle_memory). During a run, each second: critical pressure, swap more than
+    SWAP_RUN_MAX_GB above the run's own start, or 900 s kills the run, and it is that engine's
+    failure. There is no RAM cap: extra RAM and swap growth are recorded, not judged.
 
 ESTIMATOR
-    For each competitor C at each level: BigRig/C decode ratio = exp(mean over rounds of
+    For each competitor C: BigRig/C decode ratio = exp(mean over rounds of
     ln(BigRig decode tok/s) - ln(C decode tok/s)) with a 95% t interval over the 12 rounds; the
     same on long-prompt time to first token. Bars as race_llamacpp.decide.
 """
@@ -67,7 +71,7 @@ def _load(name, path):
 
 
 rl = _load("race_llamacpp", os.path.join(ROOT, "bench", "race_llamacpp.py"))
-CARD = "popular-engines-race-1"
+CARD = "popular-engines-race-2"
 ESTIMATOR_ID = rl.ESTIMATOR_ID
 BIGRIG_COMMIT = rl.BIGRIG_COMMITS["main"]
 LLAMA_DEFAULT_COMMON = ["-c", "4096", "-np", "1", "--no-webui"]
@@ -77,11 +81,13 @@ OLLAMA_PORT = 18934
 OLLAMA_MODEL = "bigrig-race/qwen36-35b-a3b-ud-q4kxl"
 GGUF_SHA256 = "707a55a8a4397ecde44de0c499d3e68c1ad1d240d1da65826b4949d1043f4450"
 CTX = 4096
-BIGRIG_BUDGET = {5.0: 6.1, 0.0: None}       # level (balloon GB) -> budget a user on that Mac runs
+BIGRIG_BUDGET = {0.0: None}                 # level (balloon GB) -> budget; 24 GB only (see docstring)
 ENGINES = ["bigrig", "llama-default", "ollama-default"]
 COMPETITORS = ["llama-default", "ollama-default"]
 RACE_ROUNDS = 12
-MAC_STATE_KILLS = ("power left AC", "memory pressure critical", "swap grew")
+MAC_STATE_KILLS = ("power left AC", "memory pressure not normal before the run")
+SWAP_RUN_MAX_GB = 4.0                       # swap growth within one run that kills it (safety, not a rule of the race)
+PRESSURE_WAIT_S = 180                       # polls (1 s) waiting for pressure to return to normal before a run
 
 
 # ---------------------------------------------------------------- pure parts (tested)
@@ -92,8 +98,9 @@ def round_engines(alive: list, rd: int) -> list:
 
 
 def mac_state_kill(killed) -> bool:
-    """A kill caused by the Mac (power, swap, pressure), which stops the level, as opposed to an
-    engine's own failure (memory, timeout, crash), which only drops that engine."""
+    """A stop caused by the Mac itself (power off AC, or pressure still raised before a run starts),
+    which stops the level, as opposed to what happens during an engine's run (critical pressure,
+    swap, timeout, crash), which is that engine's failure."""
     return bool(killed) and any(str(killed).startswith(k) for k in MAC_STATE_KILLS)
 
 
@@ -339,6 +346,13 @@ def main():
 
     def one(name, tag):
         out = os.path.join(work, tag + ".json")
+        pressure_polls = 0
+        while rl.mac_state()["pressure"] > 1:
+            if pressure_polls >= PRESSURE_WAIT_S:
+                return {"engine": name, "tag": tag, "killed": "memory pressure not normal before the run",
+                        "exit": None, "pressure_polls": pressure_polls, "unhealthy": ["pressure before the run"]}
+            time.sleep(1.0)
+            pressure_polls += 1
         before, settle_s, was_settled = rl.settle_memory()
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__), *configs[name], "--balloon-gb", str(level),
                               "--out", out], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -348,10 +362,9 @@ def main():
             time.sleep(1.0)
             st = rl.mac_state()
             peak_extra = max(peak_extra, rl.run_extra(before, st))
-            swap_max = max(swap_max, st["swap_used_gb"] - start["swap_used_gb"])
+            swap_max = max(swap_max, st["swap_used_gb"] - before["swap_used_gb"])
             killed = ("power left AC" if not st["ac_power"] else "memory pressure critical" if st["pressure"] >= 4
-                      else f"swap grew {swap_max:.2f} GB" if swap_max > rl.SWAP_GROWTH_MAX_GB
-                      else f"extra RAM {peak_extra:.2f} GB" if peak_extra > rl.EXTRA_MEM_MAX_GB
+                      else f"swap grew {swap_max:.2f} GB in this run" if swap_max > SWAP_RUN_MAX_GB
                       else "timeout" if time.time() - t0 > rl.RUN_TIMEOUT_S else None)
             if killed:
                 os.killpg(p.pid, signal.SIGTERM)
@@ -363,7 +376,7 @@ def main():
                 break
         group_s = rl.wait_group(p.pid)
         r = {"engine": name, "tag": tag, "killed": killed, "exit": p.returncode, "wall_s": round(time.time() - t0, 1),
-             "used_before_gb": before["used_gb"], "settle_s": settle_s, "settled": was_settled, "group_exit_s": group_s, "peak_extra_gb": round(peak_extra, 3),
+             "pressure_polls": pressure_polls, "used_before_gb": before["used_gb"], "swap_before_gb": before["swap_used_gb"], "settle_s": settle_s, "settled": was_settled, "group_exit_s": group_s, "peak_extra_gb": round(peak_extra, 3),
              "swap_growth_max_gb": round(swap_max, 3)}
         if not killed and p.returncode == 0 and os.path.exists(out):
             r["result"] = json.load(open(out))
@@ -407,7 +420,8 @@ def main():
         if rows:
             res["by_engine"][e] = {f"median_{k}": round(statistics.median(r["result"][k] for r in rows), 4)
                                    for k in ("decode_tok_s", "ttft_s", "ttft_long_s", "load_s", "peak_mem_gb")}
-            res["by_engine"][e].update(n=len(rows), median_peak_extra_gb=round(statistics.median(r["peak_extra_gb"] for r in rows), 3))
+            res["by_engine"][e].update(n=len(rows), median_peak_extra_gb=round(statistics.median(r["peak_extra_gb"] for r in rows), 3),
+                                       max_swap_growth_gb=round(max(r["swap_growth_max_gb"] for r in rows), 3))
     res.update(complete=True, mac_end=rl.mac_state())
     res["swap_growth_gb"] = round(res["mac_end"]["swap_used_gb"] - start["swap_used_gb"], 3)
     save()

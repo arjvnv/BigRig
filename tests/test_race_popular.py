@@ -1,5 +1,6 @@
-"""Checks for bench/race_popular.py: engine rotation, which failures stop a level, Ollama's prompt
-count, per-competitor outcomes, the registered settings, and main() end to end with stand-ins.
+"""Checks for bench/race_popular.py (card popular-engines-race-2): engine rotation, which failures stop
+a level, Ollama's prompt count, per-competitor outcomes, the registered settings, and main() end to
+end with stand-ins: no RAM cap, pressure and swap as the engine's failure, the pressure wait.
 
 Run: .venv/bin/python tests/test_race_popular.py
 """
@@ -31,9 +32,9 @@ check("no engines, no runs", rp.round_engines([], 3) == [])
 
 print("2. mac_state_kill: only the Mac's own state stops a level")
 check("power", rp.mac_state_kill("power left AC"))
-check("pressure", rp.mac_state_kill("memory pressure critical"))
-check("swap", rp.mac_state_kill("swap grew 1.20 GB"))
-check("an engine's own memory is not the Mac's state", not rp.mac_state_kill("extra RAM 11.40 GB"))
+check("pressure still raised before a run", rp.mac_state_kill("memory pressure not normal before the run"))
+check("critical pressure during a run is the engine's, not the Mac's", not rp.mac_state_kill("memory pressure critical"))
+check("swap during a run is the engine's", not rp.mac_state_kill("swap grew 4.20 GB in this run"))
 check("a timeout is not the Mac's state", not rp.mac_state_kill("timeout"))
 check("no kill", not rp.mac_state_kill(None))
 
@@ -60,11 +61,12 @@ print("5. registered settings")
 check("llama.cpp defaults: only context, one slot and no web UI", rp.LLAMA_DEFAULT_COMMON == ["-c", "4096", "-np", "1", "--no-webui"])
 check("no tuning flag leaks into llama.cpp defaults",
       not any(f in rp.LLAMA_DEFAULT_COMMON for f in ("--no-repack", "-ngl", "-t", "--cpu-moe", "--n-cpu-moe")))
-check("BigRig at the 16 GB level runs 6.1 GB", rp.BIGRIG_BUDGET[5.0] == 6.1)
-check("BigRig at the 24 GB level runs its default", rp.BIGRIG_BUDGET[0.0] is None)
+check("only the 24 GB level is registered, BigRig at its default", rp.BIGRIG_BUDGET == {0.0: None})
+check("swap kill at 4 GB within a run", rp.SWAP_RUN_MAX_GB == 4.0)
+check("no RAM cap constant is used by the race loop", "EXTRA_MEM_MAX_GB" not in open(PATH).read())
 check("same BigRig commit as the llama.cpp race", rp.BIGRIG_COMMIT == "68175eac2300caf7b61131aa07ccd6073f97248a")
 check("Ollama version pinned", rp.OLLAMA_VERSION == "0.40.19")
-check("card id", rp.CARD == "popular-engines-race-1")
+check("card id", rp.CARD == "popular-engines-race-2")
 
 
 print("6. main() end to end with stand-in engines")
@@ -73,12 +75,18 @@ ROWS = [{"text": t + " " + " ".join(f"w{i}" for i in range(70)), "tokens": 80, "
 SPEED = {"bigrig": (16.0, 9.5), "llama-default": (6.0, 130.0), "ollama-default": (5.0, 140.0)}
 
 
-def run_main(level, fail=None, own=None):
-    """fail: {(engine, round): 'bad'|'killed'|'mac'}; own: extra RAM per engine (GB)."""
+def run_main(level=0.0, fail=None, own=None, swap_left=None, pre_pressure=0):
+    """fail: {(engine, round or None): 'bad'|'pressure'|'swap'|'power'}; own: extra RAM per engine (GB);
+    swap_left: GB of swap each run of an engine leaves behind; pre_pressure: polls of raised pressure
+    before the first run of round 1 (999 = it never returns to normal)."""
     work = tempfile.mkdtemp(prefix="race_popular_test_")
-    state = {"base": 7.0, "run": None, "round": {}}
+    state = {"base": 7.0, "swap": 2.0, "run": None, "rd": None, "pre": 0, "polls": 0}
     seen = []
     REAL = rp.subprocess.Popen
+
+    def mode(e, rd):
+        f = fail or {}
+        return f.get((e, rd)) or f.get((e, None))
 
     class FakeProc:
         def __new__(cls, cmd, *x, **kw):
@@ -94,8 +102,8 @@ def run_main(level, fail=None, own=None):
             self.rd = int(tag.split("-r")[1][:2]) if tag.startswith("race-r") else -1
             seen.append((self.eng, self.rd, float(a[a.index("--balloon-gb") + 1]),
                          a[a.index("--budget") + 1] if "--budget" in a else None))
-            self.mode = (fail or {}).get((self.eng, self.rd))
-            state["run"] = self.eng
+            self.mode = mode(self.eng, self.rd)
+            state["run"], state["rd"] = self.eng, self.rd
             self.polls, self.pid, self.returncode = 0, 0, None
 
         def poll(self):
@@ -108,20 +116,34 @@ def run_main(level, fail=None, own=None):
                        "long": {"ttft_s": tl, "prompt_tokens": 1771, "mlx_prompt_tokens": 1771}, "decode_tok_s": dec,
                        "ttft_s": 1.0, "ttft_long_s": tl, "load_s": 3.0, "peak_mem_gb": 1.0, "balloon_req_gb": level,
                        "balloon_start_gb": level, "balloon_end_gb": level, "modules_outside_arm": []}, open(self.out, "w"))
-            self.returncode, state["run"] = 0, None
+            self._end()
+            self.returncode = 0
             return 0
 
-        def wait(self, timeout=None):
+        def _end(self):
+            state["swap"] += (swap_left or {}).get(self.eng, 0.0)
             state["run"] = None
+            if self.rd == 1 and state["pre"] == 0 and pre_pressure:
+                state["pre"] = pre_pressure      # raised pressure after round 1's first run
+
+        def wait(self, timeout=None):
+            self._end()
             self.returncode = -15
             return -15
 
     def fake_state():
-        e = state["run"]
+        e, m = state["run"], (mode(state["run"], state["rd"]) if state["run"] else None)
         extra = 0.0 if e is None else (own or {}).get(e, 3.0)
-        mode = (fail or {}).get((e, None)) if e else None
-        return {"ac_power": True, "swap_used_gb": 0.0, "pressure": 4 if mode == "mac" else 1,
-                "used_gb": state["base"] + extra}
+        pressure = 4 if m == "pressure" else 1
+        if e is None and state["pre"] > 0:
+            state["polls"] += 1
+            pressure = 2
+            if state["pre"] < 999:
+                state["pre"] -= 1
+                if state["pre"] == 0:
+                    state["pre"] = -1          # back to normal, never raised again
+        return {"ac_power": m != "power", "swap_used_gb": state["swap"] + (4.5 if m == "swap" else 0.0),
+                "pressure": pressure, "used_gb": state["base"] + extra}
 
     rp.subprocess.Popen = FakeProc
     saved = (rp.rl.mac_state, rp.time.sleep, rp.os.killpg, rp.rl.ct.scratch_home, rp.rl.ct.remove_home, rp.rl.ct.engine_reads_blob,
@@ -147,31 +169,55 @@ def run_main(level, fail=None, own=None):
     return json.load(open(os.path.join(work, "results.json"))), seen, code
 
 
-r, seen, code = run_main(5.0)
+def comp(r, c):
+    return r["competitors"][c]
+
+
+r, seen, code = run_main()
 check("all three engines race 13 rounds", len(r["runs"]) == 39 and code is None, (len(r["runs"]), code))
-check("every worker gets the level's balloon", {s[2] for s in seen} == {5.0})
-check("BigRig at the 16 GB level is given 6.1 GB", {s[3] for s in seen if s[0] == "bigrig"} == {"6.1"})
-check("both competitors raced", all(r["competitors"][c]["outcome"] == "raced" for c in rp.COMPETITORS), r["competitors"])
-check("decode ratio vs llama.cpp is 16/6", abs(r["competitors"]["llama-default"]["decode"]["ratio"] - 16 / 6) < 0.01,
-      r["competitors"]["llama-default"]["decode"])
-r24, seen24, _ = run_main(0.0)
-check("BigRig at the 24 GB level runs its default budget", {s[3] for s in seen24 if s[0] == "bigrig"} == {"default"})
-check("every run records that memory had settled before it", all(x.get("settled") for x in r24["runs"]))
-check("no balloon at the 24 GB level", {s[2] for s in seen24} == {0.0})
-r, seen, code = run_main(5.0, fail={("ollama-default", 0): "bad"})
-check("Ollama failing round 0 did not run; the race goes on", r["competitors"]["ollama-default"] == {"outcome": "did-not-run"}
-      and r["competitors"]["llama-default"]["outcome"] == "raced" and code is None, (r["competitors"], code))
-check("...and Ollama is not run again", not any(s[0] == "ollama-default" and s[1] >= 1 for s in seen))
-r, seen, code = run_main(5.0, fail={("llama-default", 4): "bad"})
-check("llama.cpp failing round 4 is failed-mid-race", r["competitors"]["llama-default"] == {"outcome": "failed-mid-race", "round": 4}, r["competitors"])
-check("...Ollama still raced", r["competitors"]["ollama-default"]["outcome"] == "raced")
-r, seen, code = run_main(5.0, own={"ollama-default": 11.5})
-check("Ollama over 11 GB of its own did not run (killed, level goes on)", r["competitors"]["ollama-default"] == {"outcome": "did-not-run"}
+check("no balloon", {s[2] for s in seen} == {0.0})
+check("BigRig runs its default budget", {s[3] for s in seen if s[0] == "bigrig"} == {"default"})
+check("both competitors raced", all(comp(r, c)["outcome"] == "raced" for c in rp.COMPETITORS), r["competitors"])
+check("decode ratio vs llama.cpp is 16/6", abs(comp(r, "llama-default")["decode"]["ratio"] - 16 / 6) < 0.01, comp(r, "llama-default"))
+check("every run records that memory had settled before it", all(x.get("settled") for x in r["runs"]))
+r, seen, code = run_main(level=5.0)
+check("the 16 GB level is refused", code == 3 and "no registered BigRig budget" in r.get("stopped_reason", "") and not seen,
+      (code, r.get("stopped_reason")))
+r, seen, code = run_main(own={"ollama-default": 15.0, "llama-default": 14.0})
+check("engines taking 14-15 GB of their own are not killed: no RAM cap",
+      all(comp(r, c)["outcome"] == "raced" for c in rp.COMPETITORS) and code is None, (r["competitors"], code))
+check("...and their extra RAM is recorded", r["by_engine"]["ollama-default"]["median_peak_extra_gb"] == 15.0, r["by_engine"].get("ollama-default"))
+r, seen, code = run_main(fail={("llama-default", None): "pressure"})
+check("critical pressure in llama.cpp's round 0 is llama.cpp's did-not-run; the level goes on",
+      comp(r, "llama-default") == {"outcome": "did-not-run"} and comp(r, "ollama-default")["outcome"] == "raced" and code is None,
+      (r["competitors"], code))
+check("...and llama.cpp is not run again", not any(s[0] == "llama-default" and s[1] >= 1 for s in seen))
+r, seen, code = run_main(fail={("ollama-default", 4): "pressure"})
+check("critical pressure in Ollama's round 4 is failed-mid-race", comp(r, "ollama-default") == {"outcome": "failed-mid-race", "round": 4},
+      r["competitors"])
+r, seen, code = run_main(fail={("ollama-default", 0): "swap"})
+check("4.5 GB of swap growth in one run kills it: Ollama did-not-run", comp(r, "ollama-default") == {"outcome": "did-not-run"}
       and code is None, (r["competitors"], code))
-r, seen, code = run_main(5.0, fail={("bigrig", 2): "bad"})
-check("a BigRig failure stops the level", code == 3 and "BigRig" in r.get("stopped_reason", ""), r.get("stopped_reason"))
-r, seen, code = run_main(5.0, fail={("llama-default", None): "mac"})
-check("critical memory pressure stops the level", code == 3 and "pressure" in r.get("stopped_reason", ""), r.get("stopped_reason"))
+r, seen, code = run_main(swap_left={"llama-default": 1.5})
+check("swap left over by earlier runs is not counted against later runs (1.5 GB left by every llama.cpp run)",
+      all(comp(r, c)["outcome"] == "raced" for c in rp.COMPETITORS) and code is None, (r["competitors"], code))
+r, seen, code = run_main(fail={("bigrig", 2): "pressure"})
+check("critical pressure in a BigRig run stops the level", code == 3 and "BigRig" in r.get("stopped_reason", ""), r.get("stopped_reason"))
+r, seen, code = run_main(fail={("ollama-default", 3): "power"})
+check("power off AC stops the level even in a competitor's run", code == 3 and "power" in r.get("stopped_reason", ""),
+      (code, r.get("stopped_reason")))
+r, seen, code = run_main(pre_pressure=5)
+waited = [x for x in r["runs"] if x.get("pressure_polls")]
+check("a run waits for raised pressure to return to normal, then runs", code is None and len(waited) == 1
+      and waited[0]["pressure_polls"] == 5 and "result" in waited[0], (code, [(x["tag"], x.get("pressure_polls")) for x in waited]))
+r, seen, code = run_main(pre_pressure=999)
+check("pressure that never returns to normal stops the level as Mac state", code == 3
+      and "pressure not normal" in r.get("stopped_reason", ""), (code, r.get("stopped_reason")))
+r, seen, code = run_main(fail={("ollama-default", 0): "bad"})
+check("Ollama answering badly in round 0 did not run; the race goes on", comp(r, "ollama-default") == {"outcome": "did-not-run"}
+      and comp(r, "llama-default")["outcome"] == "raced" and code is None, (r["competitors"], code))
+r, seen, code = run_main(fail={("bigrig", 2): "bad"})
+check("a BigRig bad answer stops the level", code == 3 and "BigRig" in r.get("stopped_reason", ""), r.get("stopped_reason"))
 
 print()
 if FAIL:
