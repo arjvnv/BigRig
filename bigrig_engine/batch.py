@@ -36,7 +36,23 @@ WHAT IT COSTS, WHICH IS THE PART THAT DECIDES WHETHER IT CAN BE USED HERE
 from __future__ import annotations
 
 import mlx.core as mx
-from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList, KVCache
+from mlx_lm.models.cache import (ArraysCache, BatchKVCache, BatchRotatingKVCache, KVCache,
+                                 RotatingKVCache)
+
+# mlx_lm model modules whose recurrent layers READ ArraysCache.left_padding, masking the filler
+# before it enters the state, and that tests/test_batch.py checks row for row against the model
+# run alone. Other ArraysCache models (mamba, rwkv7, baichuan_m1, ...) never read it: batched,
+# their padded rows come out slightly wrong (0.002 in the logits on a tiny mamba) with no error.
+# Add a module here only together with a test.
+_PADDING_AWARE_RECURRENT = frozenset({"mlx_lm.models.qwen3_5"})
+
+
+def _model_modules(model) -> set:
+    """The mlx_lm modules a model's code comes from (qwen3_5_moe's layers live in qwen3_5)."""
+    mods = {type(model).__module__}
+    if hasattr(model, "named_modules"):
+        mods.update(type(m).__module__ for _, m in model.named_modules())
+    return mods
 
 
 def _batch_caches(model, pads: list[int]) -> list:
@@ -49,38 +65,38 @@ def _batch_caches(model, pads: list[int]) -> list:
         BatchKVCache, the first such layer raised "'BatchKVCache' object is not subscriptable",
         so batching did not run on this model at all.
 
-    So the model is asked for its own caches and each is converted the way mlx_lm's batch
-    generator converts them: attention caches become BatchKVCache with the row padding, and an
-    ArraysCache is told the padding so its mask (pos >= left_padding) keeps the filler out of the
-    recurrent state. A model with no make_cache is all attention, which is the old behaviour.
-    Anything else is refused by name rather than run with a cache that ignores padding.
+    So the model is asked for its own caches and each is converted as mlx_lm's `_make_cache`
+    helper converts them: attention caches become BatchKVCache with the row padding, a sliding
+    window cache becomes BatchRotatingKVCache, and an ArraysCache is told the padding so its mask
+    (pos >= left_padding) keeps the filler out of the recurrent state -- but only for model code
+    known to apply that mask (_PADDING_AWARE_RECURRENT). A model with no make_cache is all
+    attention, which is the old behaviour. Anything else is refused by name; the server then
+    serves those requests one at a time, which is slower but right.
     """
     if not hasattr(model, "make_cache"):
         n_layers = len(model.layers) if hasattr(model, "layers") else len(model.model.layers)
         return [BatchKVCache(list(pads)) for _ in range(n_layers)]
 
+    recurrent_ok = bool(_model_modules(model) & _PADDING_AWARE_RECURRENT)
+
     def convert(c):
         if type(c) is KVCache:
             return BatchKVCache(list(pads))
-        if isinstance(c, ArraysCache):
+        if type(c) is RotatingKVCache and c.keep == 0:
+            return BatchRotatingKVCache(c.max_size, list(pads))
+        if isinstance(c, ArraysCache) and recurrent_ok:
             c.left_padding = mx.array(list(pads))
             return c
-        if isinstance(c, CacheList):
-            return CacheList(*(convert(s) for s in c.caches))
+        if isinstance(c, ArraysCache):
+            raise ValueError(f"{type(model).__module__}: recurrent layers that ignore batch "
+                             f"padding cannot be batched")
         raise ValueError(f"{type(c).__name__} layers cannot be batched yet")
     return [convert(c) for c in model.make_cache()]
 
 
 def _cache_arrays(caches) -> list:
     """Every array the caches hold, for mx.eval. Hybrid caches hold different things."""
-    out = []
-    for c in caches:
-        sub = c.caches if isinstance(c, CacheList) else None
-        if sub is not None:
-            out.extend(_cache_arrays(sub))
-            continue
-        out.extend(a for a in c.state if isinstance(a, mx.array))
-    return out
+    return [a for c in caches for a in c.state if isinstance(a, mx.array)]
 
 
 def plan_batch(session, want: int, prompt_tokens: int, reply_tokens: int) -> dict:

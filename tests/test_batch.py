@@ -16,6 +16,11 @@ THE ORACLE IS NOT THE CODE UNDER TEST
     Prompts of different lengths, so rows are left-padded: if the padding leaked into either the
     attention or the recurrent state, the short rows would diverge from the oracle. A prefill
     step smaller than the prompts, so the recurrent state is carried across prefill chunks.
+
+    Three layouts: Qwen3.6's hybrid, OLMoE's attention-only (no make_cache), and gpt-oss's
+    sliding window shorter than the prompts. Tokens are checked, then the logits themselves,
+    because a small padding leak can leave greedy tokens unchanged. Cache kinds that are not
+    handled must be refused by name, so the server serves them one at a time.
 """
 import os
 import sys
@@ -24,9 +29,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import mlx.core as mx                                                     # noqa: E402
 from mlx_lm.generate import generate_step                                 # noqa: E402
-from mlx_lm.models import olmoe, qwen3_5_moe                              # noqa: E402
+from mlx_lm.models import gpt_oss, olmoe, qwen3_5_moe                     # noqa: E402
 from mlx_lm.models.cache import (ArraysCache, BatchKVCache,               # noqa: E402
-                                 RotatingKVCache)
+                                 BatchRotatingKVCache, CacheList, KVCache,
+                                 RotatingKVCache, make_prompt_cache)
 
 from bigrig_engine import batch as bb                                     # noqa: E402
 
@@ -60,6 +66,18 @@ def attention_model():
                                     intermediate_size=64, num_attention_heads=4,
                                     rms_norm_eps=1e-5, vocab_size=101, num_key_value_heads=4,
                                     num_experts=8, num_experts_per_tok=2))
+    mx.eval(m.parameters())
+    return m
+
+
+def window_model():
+    """gpt-oss's architecture, shrunk: sliding-window (4 tokens) and full layers alternating."""
+    mx.random.seed(2)
+    m = gpt_oss.Model(gpt_oss.ModelArgs(
+        num_hidden_layers=4, num_local_experts=4, num_experts_per_tok=2, vocab_size=101,
+        hidden_size=64, intermediate_size=64, head_dim=16, num_attention_heads=4,
+        num_key_value_heads=2, sliding_window=4, rope_theta=10000,
+        layer_types=["sliding_attention", "full_attention"] * 2))
     mx.eval(m.parameters())
     return m
 
@@ -129,24 +147,67 @@ check("every layer gets a BatchKVCache",
 
 print()
 print("=" * 84)
-print("3. A CACHE KIND THAT IS NOT HANDLED IS REFUSED BY NAME, NOT RUN WRONGLY")
+print("3. A SLIDING-WINDOW MODEL (GPT-OSS'S LAYOUT) BATCHES, WINDOW SHORTER THAN THE PROMPTS")
 print("=" * 84)
-# A sliding-window cache given a plain BatchKVCache would attend past its window and answer
-# wrongly with no error. Refusing sends the server to its one-at-a-time fallback instead.
+gm = window_model()
+gkinds = [type(c).__name__ for c in gm.make_cache()]
+check("the tiny model has sliding-window layers", "RotatingKVCache" in gkinds, str(gkinds))
+WPROMPTS = PROMPTS + [[4, 9, 16, 25, 36, 49, 64, 81, 100, 3, 7]]      # 11 tokens > window of 4
+wref = [alone(gm, p, 12) for p in WPROMPTS]
+for step in (3, 128):
+    wgot, werr = batched(gm, WPROMPTS, 12, step=step)
+    check(f"batch of 4, prefill step {step}: every row == mlx_lm alone",
+          werr is None and wgot == wref, werr or f"{wgot} vs {wref}")
+check("sliding-window layers get a BatchRotatingKVCache",
+      all(isinstance(c, BatchRotatingKVCache) for c, k in zip(bb._batch_caches(gm, [0, 1]), gkinds)
+          if k == "RotatingKVCache"))
+
+print()
+print("=" * 84)
+print("4. THE NUMBERS, NOT JUST THE TOKENS: LAST-POSITION LOGITS EQUAL THE MODEL RUN ALONE")
+print("=" * 84)
+# Greedy tokens survive a small padding leak (0.00065-0.002 in the logits on a tiny mamba did not
+# flip one). The logits show it. A batch changes the matmul shapes and so the float32 reduction
+# order, which moves logits by ~5e-7 with no leak at all; 1e-4 sits >100x above that noise and
+# below the smallest leak seen. The reinjected-padding mutants land far above it.
+TOL = 1e-4
+for name, m in (("hybrid", hm), ("attention-only", am), ("sliding-window", gm)):
+    toks, pads, _ = bb._pad_left(PROMPTS, 0)
+    lb = m(toks, cache=bb._batch_caches(m, pads))[:, -1, :]
+    worst = 0.0
+    for i, p in enumerate(PROMPTS):
+        la = m(mx.array(p)[None], cache=make_prompt_cache(m))[0, -1, :]
+        worst = max(worst, mx.abs(lb[i] - la).max().item())
+    check(f"{name}: max |batched - alone| over 3 rows {worst:.1e} < {TOL:.0e}", worst < TOL,
+          f"{worst:.3e}")
+
+print()
+print("=" * 84)
+print("5. WHAT IS NOT HANDLED IS REFUSED BY NAME, SO THE SERVER SERVES IT ONE AT A TIME")
+print("=" * 84)
 
 
-class _Sliding:
+class _Fake:
+    """A model whose make_cache returns `caches`, from a module NOT known to mask padding."""
     layers = [object()]
 
+    def __init__(self, caches):
+        self.caches = caches
+
     def make_cache(self):
-        return [RotatingKVCache(max_size=8)]
+        return self.caches
 
 
-try:
-    bb._batch_caches(_Sliding(), [0])
-    check("RotatingKVCache is refused", False, "no error raised")
-except ValueError as e:
-    check("RotatingKVCache is refused, naming the cache", "RotatingKVCache" in str(e), str(e))
+for label, caches, needle in (
+        ("recurrent layers that ignore padding (mamba, rwkv7, ...)", [ArraysCache(2)], "padding"),
+        ("a sliding window that keeps its first tokens", [RotatingKVCache(8, keep=4)],
+         "RotatingKVCache"),
+        ("a list of caches in one layer", [CacheList(KVCache(), KVCache())], "CacheList")):
+    try:
+        bb._batch_caches(_Fake(caches), [0])
+        check(f"refused: {label}", False, "no error raised")
+    except ValueError as e:
+        check(f"refused: {label}", needle in str(e), str(e))
 
 print()
 print("=" * 84)
