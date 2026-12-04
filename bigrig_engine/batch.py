@@ -36,7 +36,51 @@ WHAT IT COSTS, WHICH IS THE PART THAT DECIDES WHETHER IT CAN BE USED HERE
 from __future__ import annotations
 
 import mlx.core as mx
-from mlx_lm.models.cache import BatchKVCache
+from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList, KVCache
+
+
+def _batch_caches(model, pads: list[int]) -> list:
+    """One batch-aware cache per layer, of the kind that layer actually uses.
+
+    WHY NOT ONE BatchKVCache PER LAYER
+        That is only right when every layer is attention. Qwen3.6 (qwen3_5 in mlx_lm) is a
+        hybrid: three of every four layers are linear attention, which keep a fixed-size
+        recurrent state in an ArraysCache and index it as cache[0] and cache[1]. Handed a
+        BatchKVCache, the first such layer raised "'BatchKVCache' object is not subscriptable",
+        so batching did not run on this model at all.
+
+    So the model is asked for its own caches and each is converted the way mlx_lm's batch
+    generator converts them: attention caches become BatchKVCache with the row padding, and an
+    ArraysCache is told the padding so its mask (pos >= left_padding) keeps the filler out of the
+    recurrent state. A model with no make_cache is all attention, which is the old behaviour.
+    Anything else is refused by name rather than run with a cache that ignores padding.
+    """
+    if not hasattr(model, "make_cache"):
+        n_layers = len(model.layers) if hasattr(model, "layers") else len(model.model.layers)
+        return [BatchKVCache(list(pads)) for _ in range(n_layers)]
+
+    def convert(c):
+        if type(c) is KVCache:
+            return BatchKVCache(list(pads))
+        if isinstance(c, ArraysCache):
+            c.left_padding = mx.array(list(pads))
+            return c
+        if isinstance(c, CacheList):
+            return CacheList(*(convert(s) for s in c.caches))
+        raise ValueError(f"{type(c).__name__} layers cannot be batched yet")
+    return [convert(c) for c in model.make_cache()]
+
+
+def _cache_arrays(caches) -> list:
+    """Every array the caches hold, for mx.eval. Hybrid caches hold different things."""
+    out = []
+    for c in caches:
+        sub = c.caches if isinstance(c, CacheList) else None
+        if sub is not None:
+            out.extend(_cache_arrays(sub))
+            continue
+        out.extend(a for a in c.state if isinstance(a, mx.array))
+    return out
 
 
 def plan_batch(session, want: int, prompt_tokens: int, reply_tokens: int) -> dict:
@@ -94,7 +138,8 @@ def generate_batch(model, prompts: list[list[int]], max_tokens,
 
     Padding is masked, not merely ignored: BatchKVCache records each row's left padding and
     builds the attention mask from it, so a short prompt never attends to the filler in front of
-    it. That is what allows prompts of different lengths in one pass at all.
+    it, and a linear-attention layer's ArraysCache zeroes the filler before it enters the
+    recurrent state. That is what allows prompts of different lengths in one pass at all.
     """
     if not prompts:
         return []
@@ -107,15 +152,14 @@ def generate_batch(model, prompts: list[list[int]], max_tokens,
     eos = set(int(e) for e in eos_ids)
     tokens, pads, width = _pad_left(prompts, pad_id)
 
-    n_layers = len(model.layers) if hasattr(model, "layers") else len(model.model.layers)
-    caches = [BatchKVCache(list(pads)) for _ in range(n_layers)]
+    caches = _batch_caches(model, pads)
 
     # Prefill everything except the final column, in bounded chunks -- the widest forward pass is
     # the largest memory spike the server can produce, batched or not.
     lead = tokens[:, :-1]
     for i in range(0, lead.shape[1], prefill_step):
         model(lead[:, i:i + prefill_step], cache=caches)
-        mx.eval([c.keys for c in caches])
+        mx.eval(_cache_arrays(caches))
 
     out = [[] for _ in range(B)]
     done = [False] * B
